@@ -1,13 +1,12 @@
+from abc import ABC, abstractmethod
+
 import numpy as np
 from scipy.integrate import solve_ivp
-from abc import ABC,abstractmethod
+
 
 class BaseModel(ABC):
-    """
-    Абстрактный базовый класс (Интерфейс) для всех математических моделей.
-    Принцип ООП: Абстракция и Наследование.
-    Он задает общий "скелет" того, что должна уметь любая модель.
-    """
+    """Общий интерфейс и численное решение моделей."""
+
     def __init__(self, params: dict, x0: float = 10.0, y0: float = 5.0):
         self.params = params
         self.x0 = x0
@@ -15,83 +14,60 @@ class BaseModel(ABC):
 
     @abstractmethod
     def derivatives(self, t: float, state: list) -> list:
-        """
-        Абстрактный метод. Он не имеет реализации здесь.
-        Любой класс, который наследуется от BaseModel, ОБЯЗАН переопределить этот метод
-        и вернуть правые части дифференциальных уравнений [dx/dt, dy/dt].
-        """
-        pass
+        """Вернуть производные численностей жертв и хищников."""
 
     def simulate(self, t_end: float = 100.0, num_points: int = 2000) -> tuple:
-        """
-        Универсальный метод для решения системы дифференциальных уравнений.
-        """
-        t_span = (0, t_end)
-        t_eval = np.linspace(0, t_end, num_points) 
+        if not np.isfinite(t_end) or t_end <= 0 or num_points < 2:
+            raise ValueError("Задайте положительный интервал и не менее двух точек.")
+        initial = np.array([self.x0, self.y0], dtype=float)
+        if not np.isfinite(initial).all() or np.any(initial < 0):
+            raise ValueError("Начальные численности должны быть конечными и неотрицательными.")
+
         solution = solve_ivp(
             fun=self.derivatives,
-            t_span=t_span,
-            y0=[self.x0, self.y0],
-            t_eval=t_eval,
-            method='RK45'
+            t_span=(0, t_end),
+            y0=initial,
+            t_eval=np.linspace(0, t_end, num_points),
+            method='RK45',
+            rtol=1e-9,
+            atol=1e-11,
         )
+        if not solution.success:
+            raise RuntimeError(solution.message)
+        if not np.isfinite(solution.y).all() or np.any(solution.y < -1e-9):
+            raise RuntimeError("Численный расчёт вышел за допустимые границы численностей.")
+        x, y = np.maximum(solution.y, 0)
+        return solution.t, x, y
 
-        return solution.t, solution.y[0], solution.y[1]
 
 class LotkaVolterra(BaseModel):
-    """
-    Классическая модель Лотки-Вольтерра.
-    Наследуется от BaseModel.
-    Параметры (ожидаются в словаре params):
-    alpha - рождаемость жертв, beta - вероятность поедания, 
-    delta - КПД хищника, gamma - смертность хищников.
-    """
+    """Классическая модель с линейным потреблением жертв."""
+
     def derivatives(self, t, state):
         x, y = state
+        p = self.params
+        return [x * (p['alpha'] - p['beta'] * y), y * (p['delta'] * x - p['gamma'])]
 
-        alpha = self.params['alpha']
-        beta = self.params['beta']
-        delta = self.params['delta']
-        gamma = self.params['gamma']
+    def relative_first_integral(self, prey_ratio, predator_ratio):
+        """Значение первого интеграла относительно минимума в E1."""
+        p = self.params
+        return (
+            p['gamma'] * (prey_ratio - 1 - np.log(prey_ratio))
+            + p['alpha'] * (predator_ratio - 1 - np.log(predator_ratio))
+        )
 
-        dx_dt = alpha * x - beta * x * y
-        dy_dt = delta * x * y - gamma * y
-
-        return [dx_dt,dy_dt]
 
 class RosenzweigMacArthur(BaseModel):
-    """
-    Модифицированная модель Розенцвейга-Макартура.
-    Учитывает логистический рост жертв (емкость среды K)
-    и насыщение хищника (функция Холлинга II типа с параметрами m и a).
-    """
-    def derivatives(self, t: float, state: list) -> list:
+    """Модель с ёмкостью среды и насыщением потребления."""
+
+    def consumption(self, x):
+        """Потребление на одного хищника по Холлингу II."""
+        return self.params['m'] * x / (self.params['a'] + x)
+
+    def derivatives(self, t, state):
         x, y = state
-
-        alpha = self.params['alpha']
-        K = self.params['K']
-        m = self.params['m']
-        a = self.params['a']
-        delta = self.params['delta']
-        gamma = self.params['gamma']
-
-        dx_dt = alpha * x * (1 - x / K) - (m * x * y) / (a + x)
-        dy_dt = (delta * m * x * y) / (a + x) - gamma * y
-
+        p = self.params
+        consumed = self.consumption(x) * y
+        dx_dt = p['alpha'] * x * (1 - x / p['K']) - consumed
+        dy_dt = p['delta'] * consumed - p['gamma'] * y
         return [dx_dt, dy_dt]
-
-# if __name__ == "__main__":
-#     print("Тестирование моделей...")
-    
-#     # Тест 1: Классическая модель
-#     lv_params = {'alpha': 1.0, 'beta': 0.1, 'delta': 0.05, 'gamma': 0.5}
-#     lv_model = LotkaVolterra(lv_params, x0=10, y0=5)
-#     t, x, y = lv_model.simulate(t_end=50)
-#     print(f"Лотка-Вольтерра: время {t.shape}, x {x.shape}, y {y.shape}")
-    
-#     # Тест 2: Модифицированная модель
-#     rm_params = {'alpha': 1.0, 'K': 100, 'm': 1.2, 'a': 15, 'delta': 0.1, 'gamma': 0.4}
-#     rm_model = RosenzweigMacArthur(rm_params, x0=10, y0=5)
-#     t2, x2, y2 = rm_model.simulate(t_end=50)
-#     print(f"Розенцвейг-Макартур: время {t2.shape}, x2 {x2.shape}, y2 {y2.shape}")
-

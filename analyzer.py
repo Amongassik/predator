@@ -1,120 +1,94 @@
 import numpy as np
 from scipy.signal import find_peaks
+
 from models import BaseModel, LotkaVolterra, RosenzweigMacArthur
 
+
 class Analyzer:
-    """Класс для математического анализа моделей."""
+    """Равновесия, линеаризация и статистика траектории."""
+
+    @staticmethod
+    def _coexistence_prey(model: RosenzweigMacArthur):
+        p = model.params
+        net_growth = p['delta'] * p['m'] - p['gamma']
+        if net_growth <= 0:
+            return None
+        return p['gamma'] * p['a'] / net_growth
+
+    @staticmethod
+    def critical_capacity(model: RosenzweigMacArthur):
+        x_star = Analyzer._coexistence_prey(model)
+        return None if x_star is None else model.params['a'] + 2 * x_star
 
     @staticmethod
     def get_equilibria(model: BaseModel) -> dict:
-        """
-        Находит стационарные точки (равновесия) для конкретной модели.
-        Возвращает словарь с точками E0 (тривиальная) и E1 (нетривиальная).
-        """
-        eq_points = {'E0': (0.0, 0.0), 'E1': None}
-
-        if (isinstance(model, LotkaVolterra)):
-            p = model.params
-            x_star = p['gamma'] / p['delta']
-            y_star = p['alpha'] / p['beta']
-            eq_points['E1'] = (x_star, y_star)
-
+        points = {'E0': (0.0, 0.0), 'E1': None}
+        p = model.params
+        if isinstance(model, LotkaVolterra):
+            points['E1'] = (p['gamma'] / p['delta'], p['alpha'] / p['beta'])
         elif isinstance(model, RosenzweigMacArthur):
-            p = model.params
-            if p['delta'] * p['m'] > p['gamma']:
-                x_star = (p['gamma'] * p['a']) / (p['delta'] * p['m'] - p['gamma'])
-                if x_star < p['K']:
-                    y_star = (p['alpha'] * (p['a'] + x_star) / p['m']) * (1 - x_star / p['K'])
-                    eq_points['E1'] = (x_star, y_star)
-        
-        return eq_points
+            points['E2'] = (p['K'], 0.0)
+            x_star = Analyzer._coexistence_prey(model)
+            if x_star is not None and x_star < p['K'] and not np.isclose(x_star, p['K'], rtol=1e-12, atol=0):
+                y_star = p['alpha'] * (p['a'] + x_star) / p['m'] * (1 - x_star / p['K'])
+                points['E1'] = (x_star, y_star)
+        return points
 
     @staticmethod
     def get_jacobian(model: BaseModel, x: float, y: float) -> np.ndarray:
-        """
-        Вычисляет матрицу Якоби (матрицу частных производных) в заданной точке.
-        """
-
+        p = model.params
+        alpha, delta, gamma = p['alpha'], p['delta'], p['gamma']
         if isinstance(model, LotkaVolterra):
-            p = model.params
-            alpha, beta = p['alpha'], p['beta']
-            delta, gamma = p['delta'], p['gamma']
+            beta = p['beta']
             return np.array([
                 [alpha - beta * y, -beta * x],
-                [delta * y, delta * x - gamma]
+                [delta * y, delta * x - gamma],
             ])
-        elif isinstance(model, RosenzweigMacArthur):
-            p = model.params
-            alpha, K, m, a = p['alpha'], p['K'], p['m'], p['a']
-            delta, gamma = p['delta'], p['gamma']
-            j11 = alpha * (1 - 2 * x / K) - (m * a * y) / ((a + x) ** 2)
-            j12 = -(m * x) / (a + x)
-            j21 = (delta * m * a * y) / ((a + x) ** 2)
-            j22 = (delta * m * x) / (a + x) - gamma
+        if isinstance(model, RosenzweigMacArthur):
+            a = p['a']
+            rate = model.consumption(x)
+            derivative = p['m'] * a / (a + x) ** 2
             return np.array([
-                [j11, j12],
-                [j21, j22]
+                [alpha * (1 - 2 * x / p['K']) - derivative * y, -rate],
+                [delta * derivative * y, delta * rate - gamma],
             ])
+        raise TypeError("Для этой модели матрица Якоби не задана.")
 
     @staticmethod
     def analyze_stability(model: BaseModel, x: float, y: float) -> dict:
-        """
-        Исследует точку на устойчивость (первый метод Ляпунова).
-        Возвращает собственные значения и текстовое описание типа точки.
-        """
-        J = Analyzer.get_jacobian(model, x, y)
-        eigenvalues = np.linalg.eigvals(J)
-        
-        real_parts = np.real(eigenvalues)
-        imag_parts = np.imag(eigenvalues)
-        
-        if np.all(real_parts > 0):
-            point_type = "Неустойчивый узел (Unstable Node)"
-        elif np.all(real_parts < 0):
-            point_type = "Устойчивый узел (Stable Node)"
-        elif real_parts[0] * real_parts[1] < 0:
-            point_type = "Седло (Saddle)"
-        elif np.allclose(real_parts, 0) and np.any(imag_parts != 0):
-            point_type = "Центр (Center)"
-        elif np.any(imag_parts != 0):
-            if real_parts[0] > 0:
-                point_type = "Неустойчивый фокус (Unstable Focus)"
-            else:
-                point_type = "Устойчивый фокус (Stable Focus)"
+        jacobian = Analyzer.get_jacobian(model, x, y)
+        eigenvalues = np.linalg.eigvals(jacobian)
+        tolerance = 64 * np.finfo(float).eps * max(1.0, np.linalg.norm(jacobian, ord=np.inf))
+        real_parts = eigenvalues.real
+        has_imaginary = np.any(np.abs(eigenvalues.imag) > tolerance)
+        negative = bool(np.all(real_parts < -tolerance))
+        positive = bool(np.all(real_parts > tolerance))
+        center = False
+
+        if negative:
+            point_type = "Устойчивый фокус" if has_imaginary else "Устойчивый узел"
+        elif positive:
+            point_type = "Неустойчивый фокус" if has_imaginary else "Неустойчивый узел"
+        elif real_parts.min() < -tolerance and real_parts.max() > tolerance:
+            point_type = "Седло"
+        elif has_imaginary:
+            center = isinstance(model, LotkaVolterra)
+            point_type = "Центр" if center else "Критический случай (линеаризация)"
         else:
-            point_type = "Вырожденный случай (Degenerate)"
-            
-        return {
-            'eigenvalues': eigenvalues,
-            'type': point_type,
-            'is_stable': np.all(real_parts < 0) or (np.allclose(real_parts, 0) and np.any(imag_parts != 0))
-        }
+            point_type = "Нулевое собственное значение"
+
+        return {'eigenvalues': eigenvalues, 'type': point_type, 'is_stable': negative or center}
 
     @staticmethod
     def calculate_stats(t: np.ndarray, x: np.ndarray, y: np.ndarray) -> dict:
-        """
-        Считает численную статистику по временным рядам.
-        """
+        """Размах, средние и период по выраженным пикам последних 40 % ряда."""
         stats = {}
-        
-        stats['mean_x'] = np.mean(x)
-        stats['mean_y'] = np.mean(y)
-        stats['amp_x'] = np.max(x) - np.min(x)
-        stats['amp_y'] = np.max(y) - np.min(y)
-
-        start_idx = int(len(x) * 0.6) 
-        x_late, y_late, t_late = x[start_idx:], y[start_idx:], t[start_idx:]
-        
-        peaks_x, _ = find_peaks(x_late)
-        peaks_y, _ = find_peaks(y_late)
-        
-        period_x = np.mean(np.diff(t_late[peaks_x])) if len(peaks_x) > 1 else 0
-        period_y = np.mean(np.diff(t_late[peaks_y])) if len(peaks_y) > 1 else 0
-        
-        stats['period_x'] = period_x
-        stats['period_y'] = period_y
-        
-        stats['risk_extinction'] = (np.min(x) < 0.1) or (np.min(y) < 0.1)
-        
+        start = int(len(t) * 0.6)
+        for label, series in (('x', x), ('y', y)):
+            amplitude = float(np.ptp(series))
+            stats[f'mean_{label}'] = float(np.mean(series))
+            stats[f'amp_{label}'] = amplitude
+            peaks, _ = find_peaks(series[start:], prominence=max(1e-8, amplitude * 0.002))
+            stats[f'period_{label}'] = float(np.mean(np.diff(t[start:][peaks]))) if len(peaks) > 1 else 0.0
+        stats['risk_extinction'] = bool(min(x.min(), y.min()) < 0.1)
         return stats
-

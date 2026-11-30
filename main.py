@@ -1,322 +1,322 @@
-# main.py
 import sys
+
 import numpy as np
-from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
-                             QHBoxLayout, QComboBox, QPushButton, QGroupBox, 
-                             QFormLayout, QDoubleSpinBox, QTextEdit, QTabWidget, QSlider, QLabel)
-from PyQt6.QtCore import Qt, QTimer
-import matplotlib
-matplotlib.use('QtAgg') 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
+from PyQt6.QtCore import QSignalBlocker, Qt, QTimer
+from PyQt6.QtWidgets import (
+    QApplication, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox,
+    QHBoxLayout, QLabel, QMainWindow, QPushButton, QSlider, QTabWidget,
+    QTextEdit, QVBoxLayout, QWidget,
+)
 
-from models import LotkaVolterra, RosenzweigMacArthur
 from analyzer import Analyzer
+from models import LotkaVolterra, RosenzweigMacArthur
+
+
+PARAMETERS = [
+    ('alpha', 'Рост жертв α', 1.0, 0.1, 5.0, 0.1),
+    ('beta', 'Поедание β', 0.5, 0.01, 2.0, 0.01),
+    ('delta', 'Прирост хищников δ', 0.4, 0.01, 2.0, 0.05),
+    ('gamma', 'Смертность хищников γ', 1.0, 0.01, 2.0, 0.05),
+    ('K', 'Ёмкость среды K', 60.0, 1.0, 300.0, 5.0),
+    ('m', 'Предельное потребление m', 1.2, 0.1, 5.0, 0.1),
+    ('a', 'Полунасыщение a', 15.0, 1.0, 50.0, 1.0),
+    ('x0', 'Жертвы x₀', 4.5, 0.0, 300.0, 0.5),
+    ('y0', 'Хищники y₀', 2.0, 0.0, 300.0, 0.5),
+    ('t_end', 'Интервал до t', 35.0, 1.0, 500.0, 5.0),
+]
+
+CLASSIC = {'alpha': 1.0, 'beta': 0.5, 'delta': 0.4, 'gamma': 1.0,
+           'x0': 4.5, 'y0': 2.0, 't_end': 35.0}
+MODIFIED = {'alpha': 1.0, 'delta': 0.5, 'gamma': 0.4, 'm': 1.2, 'a': 15.0,
+            'x0': 10.0, 'y0': 5.0, 't_end': 240.0}
+EXPERIMENTS = (
+    ('Лотка–Вольтерра', 0, CLASSIC),
+    ('Розенцвейг–Макартур · K = 60', 1, {**MODIFIED, 'K': 60.0}),
+    ('Розенцвейг–Макартур · K = 100', 1, {**MODIFIED, 'K': 100.0}),
+)
+
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Лабораторная работа: Динамика Хищник-Жертва")
-        self.resize(1300, 850)
+        self.setWindowTitle("Лабораторная работа — Хищники и жертвы")
+        self.resize(1180, 730)
 
-        # --- Состояние для анимации ---
-        self.timer = QTimer()
+        self.timer = QTimer(self, interval=30)
         self.timer.timeout.connect(self.animate)
-        self.is_playing = False
+        self.animation_speed = 1
         self.current_step = 0
-        self.t_data, self.x_data, self.y_data = None, None, None
+        self.t_data = None
         self.model = None
-        
-        # Настройки "осциллографа"
-        self.time_window = 200.0 # Сколько времени показывать на графике одновременно
-        self.animation_speed = 5  # Сколько точек данных пролетает за один тик таймера
-
         self.param_widgets = {}
+
         self.setup_ui()
-        
-        # Первоначальный расчет (без запуска анимации)
-        self.calculate_data()
+        self.load_experiment(0)
 
     def setup_ui(self):
-        central_widget = QWidget()
-        self.setCentralWidget(central_widget)
-        main_layout = QHBoxLayout(central_widget)
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QHBoxLayout(central)
+        sidebar = QVBoxLayout()
+        layout.addLayout(sidebar)
 
-        # --- ЛЕВАЯ ПАНЕЛЬ ---
-        left_panel = QWidget()
-        left_layout = QVBoxLayout(left_panel)
-        left_panel.setFixedWidth(380)
-
-        # 1. Выбор модели
-        model_group = QGroupBox("Выбор модели")
-        model_layout = QVBoxLayout()
+        model_box = QGroupBox("Модель и эксперимент")
+        model_box.setFixedWidth(330)
+        model_layout = QVBoxLayout(model_box)
         self.model_combo = QComboBox()
-        self.model_combo.addItems(["Классическая (Лотка-Вольтерра)", "Модифицированная (Розенцвейг-Макартур)"])
-        self.model_combo.currentIndexChanged.connect(self.on_model_change)
+        self.model_combo.addItems(["Лотка–Вольтерра", "Розенцвейг–Макартур"])
+        self.experiment_combo = QComboBox()
+        self.experiment_combo.addItems([item[0] for item in EXPERIMENTS] + ["Свои параметры"])
         model_layout.addWidget(self.model_combo)
-        model_group.setLayout(model_layout)
-        left_layout.addWidget(model_group)
+        model_layout.addWidget(self.experiment_combo)
+        sidebar.addWidget(model_box)
 
-        # 2. Параметры
-        self.params_group = QGroupBox("Параметры системы")
-        self.params_form = QFormLayout()
-        params_list = [
-            ('alpha', 'Рождаемость жертв (α)', 1.0, 0.1, 5.0, 0.1),
-            ('beta', 'Поедание (β)', 0.1, 0.01, 2.0, 0.01),
-            ('delta', 'КПД хищника (δ)', 0.5, 0.01, 2.0, 0.05),
-            ('gamma', 'Смертность хищника (γ)', 0.4, 0.01, 2.0, 0.05),
-            ('K', 'Емкость среды (K)', 100.0, 10.0, 300.0, 5.0),
-            ('m', 'Скорость поедания (m)', 1.2, 0.1, 5.0, 0.1),
-            ('a', 'Константа насыщения (a)', 15.0, 1.0, 50.0, 1.0)
-        ]
+        parameters = QGroupBox("Параметры и начальные условия")
+        self.params_form = QFormLayout(parameters)
+        for key, label, default, minimum, maximum, step in PARAMETERS:
+            field = QDoubleSpinBox()
+            field.setRange(minimum, maximum)
+            field.setSingleStep(step)
+            field.setValue(default)
+            field.setKeyboardTracking(False)
+            self.params_form.addRow(label, field)
+            self.param_widgets[key] = field
+            field.valueChanged.connect(self.on_params_changed)
+        sidebar.addWidget(parameters)
 
-        for key, label, default, min_val, max_val, step in params_list:
-            spinbox = QDoubleSpinBox()
-            spinbox.setRange(min_val, max_val)
-            spinbox.setSingleStep(step)
-            spinbox.setValue(default)
-            spinbox.valueChanged.connect(self.on_params_changed) # Пересчет при изменении параметра
-            self.params_form.addRow(label, spinbox)
-            self.param_widgets[key] = spinbox
-            
-        self.params_group.setLayout(self.params_form)
-        left_layout.addWidget(self.params_group)
-
-        # 3. Блок управления анимацией
-        control_group = QGroupBox("Управление экспериментом")
-        control_layout = QVBoxLayout()
-        
-        # Кнопки
-        btn_layout = QHBoxLayout()
-        self.btn_play = QPushButton("▶ Старт")
-        self.btn_play.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; padding: 10px;")
+        buttons = QHBoxLayout()
+        self.btn_play = QPushButton("Старт")
+        self.btn_reset = QPushButton("Сброс")
+        self.btn_full = QPushButton("Весь расчёт")
+        for button in (self.btn_play, self.btn_reset, self.btn_full):
+            buttons.addWidget(button)
         self.btn_play.clicked.connect(self.toggle_play)
-        
-        self.btn_reset = QPushButton("↺ Сброс")
-        self.btn_reset.setStyleSheet("background-color: #f44336; color: white; font-weight: bold; padding: 10px;")
         self.btn_reset.clicked.connect(self.reset_experiment)
-        
-        btn_layout.addWidget(self.btn_play)
-        btn_layout.addWidget(self.btn_reset)
-        control_layout.addLayout(btn_layout)
+        self.btn_full.clicked.connect(self.show_full_run)
+        sidebar.addLayout(buttons)
 
-        # Ползунок скорости
-        speed_layout = QHBoxLayout()
-        speed_layout.addWidget(QLabel("Скорость:"))
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("Скорость"))
         self.speed_slider = QSlider(Qt.Orientation.Horizontal)
-        self.speed_slider.setRange(1, 20)
+        self.speed_slider.setRange(1, 5)
         self.speed_slider.setValue(self.animation_speed)
         self.speed_slider.valueChanged.connect(self.change_speed)
-        speed_layout.addWidget(self.speed_slider)
-        control_layout.addLayout(speed_layout)
+        controls.addWidget(self.speed_slider)
+        self.time_label = QLabel()
+        controls.addWidget(self.time_label)
+        sidebar.addLayout(controls)
 
-        control_group.setLayout(control_layout)
-        left_layout.addWidget(control_group)
+        self.stats_text = QTextEdit(readOnly=True)
+        self.stats_text.setMinimumHeight(155)
+        sidebar.addWidget(self.stats_text, stretch=1)
 
-        # 4. Статистика
-        stats_group = QGroupBox("Анализ и статистика")
-        stats_layout = QVBoxLayout()
-        self.stats_text = QTextEdit()
-        self.stats_text.setReadOnly(True)
-        self.stats_text.setStyleSheet("background-color: #f0f0f0; font-family: Consolas;")
-        stats_layout.addWidget(self.stats_text)
-        stats_group.setLayout(stats_layout)
-        left_layout.addWidget(stats_group)
-
-        main_layout.addWidget(left_panel)
-
-        # --- ПРАВАЯ ПАНЕЛЬ (Графики) ---
-        right_panel = QWidget()
-        right_layout = QVBoxLayout(right_panel)
         self.tabs = QTabWidget()
-        
-        # Временные ряды
-        self.time_fig = Figure(figsize=(5, 4), dpi=100)
-        self.time_canvas = FigureCanvas(self.time_fig)
-        self.ax_time = self.time_fig.add_subplot(111)
-        
-        # Создаем линии ЗАРАНЕЕ (для оптимизации, чтобы не перерисовывать всё)
-        self.line_x, = self.ax_time.plot([], [], label='Жертвы (x)', color='#1f77b4', linewidth=2)
-        self.line_y, = self.ax_time.plot([], [], label='Хищники (y)', color='#ff7f0e', linewidth=2)
-        self.ax_time.set_title("Динамика популяций во времени")
-        self.ax_time.set_xlabel("Время (t)")
-        self.ax_time.set_ylabel("Численность")
-        self.ax_time.legend(loc='upper right')
-        self.ax_time.grid(True, linestyle='--', alpha=0.6)
-        self.time_fig.tight_layout()
-        self.tabs.addTab(self.time_canvas, "Динамика во времени")
+        layout.addWidget(self.tabs, stretch=1)
+        self.time_canvas, self.ax_time = self.add_plot("Динамика во времени")
+        self.phase_canvas, self.ax_phase = self.add_plot("Фазовый портрет")
+        self.holling_canvas, self.ax_holling = self.add_plot("Функция Холлинга II")
+        self.model_combo.currentIndexChanged.connect(self.on_model_change)
+        self.experiment_combo.currentIndexChanged.connect(self.load_experiment)
 
-        # Фазовый портрет
-        self.phase_fig = Figure(figsize=(5, 4), dpi=100)
-        self.phase_canvas = FigureCanvas(self.phase_fig)
-        self.ax_phase = self.phase_fig.add_subplot(111)
-        
-        self.line_phase, = self.ax_phase.plot([], [], color='purple', alpha=0.7, linewidth=1.5, label='Траектория')
-        self.point_current, = self.ax_phase.plot([], [], 'ko', markersize=5, label='Текущее состояние') # Точка "сейчас"
-        
-        self.ax_phase.set_title("Фазовый портрет")
-        self.ax_phase.set_xlabel("Численность жертв (x)")
-        self.ax_phase.set_ylabel("Численность хищников (y)")
-        self.ax_phase.legend(loc='upper right')
-        self.ax_phase.grid(True, linestyle='--', alpha=0.6)
-        self.phase_fig.tight_layout()
-        self.tabs.addTab(self.phase_canvas, "Фазовый портрет")
+    def add_plot(self, label):
+        figure = Figure(layout='constrained', dpi=100)
+        canvas = FigureCanvas(figure)
+        self.tabs.addTab(canvas, label)
+        return canvas, figure.add_subplot()
 
-        right_layout.addWidget(self.tabs)
-        main_layout.addWidget(right_panel, stretch=1)
+    def update_model_fields(self):
+        classic = self.model_combo.currentIndex() == 0
+        self.params_form.setRowVisible(self.param_widgets['beta'], classic)
+        for key in ('K', 'm', 'a'):
+            self.params_form.setRowVisible(self.param_widgets[key], not classic)
+        self.tabs.setTabVisible(self.tabs.indexOf(self.holling_canvas), not classic)
 
-        self.on_model_change(0)
+    def load_experiment(self, index):
+        if index >= len(EXPERIMENTS):
+            return
+        _, model_index, parameters = EXPERIMENTS[index]
+        with QSignalBlocker(self.model_combo):
+            self.model_combo.setCurrentIndex(model_index)
+        for key, value in parameters.items():
+            field = self.param_widgets[key]
+            with QSignalBlocker(field):
+                field.setValue(value)
+        self.update_model_fields()
+        self.calculate_data()
 
     def on_model_change(self, index):
-        is_classic = (index == 0)
-        for key in ['K', 'm', 'a']:
-            self.param_widgets[key].setVisible(not is_classic)
-            label = self.params_form.labelForField(self.param_widgets[key])
-            if label: label.setVisible(not is_classic)
-        self.reset_experiment()
+        self.update_model_fields()
+        self.on_params_changed()
 
     def on_params_changed(self):
-        """Если пользователь крутит параметры, мы ставим на паузу и пересчитываем траекторию"""
-        if self.is_playing:
-            self.toggle_play() # Ставим на паузу
+        with QSignalBlocker(self.experiment_combo):
+            self.experiment_combo.setCurrentIndex(len(EXPERIMENTS))
         self.calculate_data()
 
     def calculate_data(self):
-        """Предварительный расчет всей траектории"""
+        self.stop_animation()
+        parameters = {key: widget.value() for key, widget in self.param_widgets.items()}
+        x0, y0, t_end = (parameters.pop(key) for key in ('x0', 'y0', 't_end'))
+        model_class = (LotkaVolterra, RosenzweigMacArthur)[self.model_combo.currentIndex()]
+        self.model = model_class(parameters, x0, y0)
         try:
-            params = {key: widget.value() for key, widget in self.param_widgets.items()}
-            if self.model_combo.currentIndex() == 0:
-                self.model = LotkaVolterra(params, x0=10.0, y0=5.0)
-            else:
-                self.model = RosenzweigMacArthur(params, x0=10.0, y0=5.0)
-
-            # Считаем на много шагов вперед (например, 1000 единиц времени)
-            self.t_data, self.x_data, self.y_data = self.model.simulate(t_end=10000.0, num_points=100000)
-            
-            self.current_step = 0
+            sample_count = min(24001, round(t_end * 100) + 1)
+            self.t_data, self.x_data, self.y_data = self.model.simulate(t_end, sample_count)
+        except (ValueError, RuntimeError) as error:
+            self.t_data = None
+            self.stats_text.setPlainText(f"Ошибка расчёта: {error}")
+            self.time_label.clear()
+            for axes in (self.ax_time, self.ax_phase, self.ax_holling):
+                axes.clear()
+                axes.figure.canvas.draw_idle()
+        else:
+            self.equilibria = Analyzer.get_equilibria(self.model)
+            self.draw_static_elements()
             self.update_stats()
-            self.draw_static_elements() # Рисуем точки равновесия
-            
-            # Показываем начальное состояние
-            self.update_frame()
-            
-        except Exception as e:
-            self.stats_text.setText(f"Ошибка: {e}")
+            self.show_full_run()
+        for button in (self.btn_play, self.btn_reset, self.btn_full):
+            button.setEnabled(self.t_data is not None)
 
     def draw_static_elements(self):
-        """Отрисовка того, что не движется (точки равновесия)"""
+        self.ax_time.clear()
+        self.line_x, = self.ax_time.plot([], [], '#2467a7', lw=1.65, label='Жертвы x(t)')
+        self.line_y, = self.ax_time.plot([], [], '#bd551d', lw=1.65, label='Хищники y(t)')
+        self.ax_time.set(title='Динамика популяций', xlabel='Время t', ylabel='Численность')
+        self.ax_time.set_xlim(0, self.t_data[-1])
+        self.ax_time.set_ylim(0, 1.12 * max(self.x_data.max(), self.y_data.max(), 1))
+        self.ax_time.grid(alpha=0.24)
+        self.ax_time.legend(loc='upper right')
+
         self.ax_phase.clear()
-        # Заново добавляем линии после clear
-        self.line_phase, = self.ax_phase.plot([], [], color='purple', alpha=0.7, linewidth=1.5, label='Траектория')
-        self.point_current, = self.ax_phase.plot([], [], 'ko', markersize=5, label='Текущее')
-        
-        eqs = Analyzer.get_equilibria(self.model)
-        if eqs['E0']:
-            self.ax_phase.plot(eqs['E0'][0], eqs['E0'][1], 'ro', markersize=6, label='E0 (Седло)')
-        if eqs['E1']:
-            self.ax_phase.plot(eqs['E1'][0], eqs['E1'][1], 'go', markersize=8, label='E1 (Равновесие)')
-            
-        self.ax_phase.legend(loc='upper right')
-        self.ax_phase.grid(True, linestyle='--', alpha=0.6)
+        self.ax_phase.set(title='Фазовый портрет', xlabel='Численность жертв x',
+                          ylabel='Численность хищников y')
+        self.ax_phase.grid(alpha=0.24)
+        self.line_phase, = self.ax_phase.plot([], [], color='#753994', lw=1.6, label='Траектория')
+        self.point_current, = self.ax_phase.plot([], [], 'o', color='#26212d', ms=4, label='Текущее состояние')
+        colors = {'E0': '#b84d37', 'E1': '#1c7b61', 'E2': '#3270aa'}
+        for name, coordinates in self.equilibria.items():
+            if coordinates is not None:
+                x, y = coordinates
+                self.ax_phase.plot(x, y, 'o', color=colors[name], ms=6,
+                                   label=f'{name} ({x:.2f}; {y:.2f})')
+        self.ax_phase.update_datalim(np.column_stack((self.x_data, self.y_data)))
+        if isinstance(self.model, LotkaVolterra):
+            self.plot_classic_orbits()
+        else:
+            self.plot_holling()
+        self.ax_phase.autoscale_view()
+        self.ax_phase.legend(loc='upper right', fontsize=9)
+
+    def plot_classic_orbits(self):
+        x_star, y_star = self.equilibria['E1']
+        test_ratios = np.array([1.14, 1.30, 1.49, 1.70, 1.94])
+        levels = np.asarray(self.model.relative_first_integral(test_ratios, 1.0))
+        alpha, gamma = self.model.params['alpha'], self.model.params['gamma']
+        x_extent, y_extent = levels[-1] / gamma, levels[-1] / alpha
+        ratios_x = np.geomspace(np.exp(-1-x_extent), 2*(1+x_extent), 450)
+        ratios_y = np.geomspace(np.exp(-1-y_extent), 2*(1+y_extent), 450)
+        energy = self.model.relative_first_integral(ratios_x[None, :], ratios_y[:, None])
+        self.ax_phase.contour(x_star * ratios_x, y_star * ratios_y, energy,
+                              levels=levels, cmap='viridis', alpha=0.8, linewidths=1.0)
+
+    def plot_holling(self):
+        self.ax_holling.clear()
+        p = self.model.params
+        prey = np.linspace(0, max(p['K'], 5 * p['a']), 500)
+        self.ax_holling.plot(prey, self.model.consumption(prey), color='#2467a7', lw=2,
+                             label='Потребление f(x)')
+        self.ax_holling.axhline(p['m'], linestyle='--', color='#5f6671', label=f"Предел m = {p['m']:g}")
+        self.ax_holling.plot(p['a'], p['m'] / 2, 'o', color='#bd551d', label='f(a) = m/2')
+        self.ax_holling.set(title='Насыщение потребления по Холлингу II',
+                             xlabel='Численность жертв x', ylabel='Потребление на одного хищника')
+        self.ax_holling.set_ylim(bottom=0)
+        self.ax_holling.grid(alpha=0.24)
+        self.ax_holling.legend()
+        self.holling_canvas.draw_idle()
+
+    def stop_animation(self):
+        self.timer.stop()
+        self.btn_play.setText("Старт")
 
     def toggle_play(self):
-        """Обработка кнопки Старт/Пауза"""
-        if self.is_playing:
-            self.timer.stop()
-            self.btn_play.setText("▶ Старт")
-            self.btn_play.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; padding: 10px;")
-        else:
-            # Если дошли до конца, начинаем сначала
-            if self.current_step >= len(self.t_data) - 1:
-                self.current_step = 0
-            self.timer.start(30) # 30 мс = ~33 кадра в секунду
-            self.btn_play.setText("⏸ Пауза")
-            self.btn_play.setStyleSheet("background-color: #FF9800; color: white; font-weight: bold; padding: 10px;")
-        
-        self.is_playing = not self.is_playing
+        if self.t_data is None:
+            return
+        if self.timer.isActive():
+            self.stop_animation()
+            return
+        if self.current_step == len(self.t_data) - 1:
+            self.current_step = 0
+            self.update_frame()
+        self.timer.start()
+        self.btn_play.setText("Пауза")
 
     def reset_experiment(self):
-        """Сброс на начало"""
-        self.timer.stop()
-        self.is_playing = False
-        self.btn_play.setText("▶ Старт")
-        self.btn_play.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; padding: 10px;")
+        self.stop_animation()
         self.current_step = 0
-        self.calculate_data()
+        self.update_frame()
+
+    def show_full_run(self):
+        self.stop_animation()
+        self.current_step = len(self.t_data) - 1
+        self.update_frame()
 
     def change_speed(self, value):
         self.animation_speed = value
 
     def animate(self):
-        """Вызывается таймером каждый тик"""
-        self.current_step += self.animation_speed
-        if self.current_step >= len(self.t_data) - 1:
-            self.current_step = len(self.t_data) - 1
-            self.timer.stop()
-            self.is_playing = False
-            self.btn_play.setText("▶ Старт")
-            self.btn_play.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; padding: 10px;")
-        
+        last = len(self.t_data) - 1
+        step = max(1, round(last * self.animation_speed / 300))
+        self.current_step = min(self.current_step + step, last)
+        if self.current_step == last:
+            self.stop_animation()
         self.update_frame()
 
     def update_frame(self):
-        """Обновляет данные на графиках (без полной очистки)"""
-        idx = self.current_step
-        if idx == 0: return
-
-        # 1. Временные ряды (эффект осциллографа)
-        current_time = self.t_data[idx]
-        self.line_x.set_data(self.t_data[:idx], self.x_data[:idx])
-        self.line_y.set_data(self.t_data[:idx], self.y_data[:idx])
-        
-        # Сдвигаем окно просмотра
-        if current_time > self.time_window:
-            self.ax_time.set_xlim(current_time - self.time_window, current_time)
-        else:
-            self.ax_time.set_xlim(0, self.time_window)
-            
-        # Автомасштаб по Y, чтобы график не вылезал за края
-        self.ax_time.relim()
-        self.ax_time.autoscale_view(scalex=False, scaley=True)
-        self.time_canvas.draw()
-
-        # 2. Фазовый портрет
-        self.line_phase.set_data(self.x_data[:idx], self.y_data[:idx])
-        self.point_current.set_data([self.x_data[idx]], [self.y_data[idx]])
-        
-        # Авто-масштабирование фазового портрета, чтобы траектория ВСЕГДА была видна
-        self.ax_phase.relim()
-        self.ax_phase.autoscale_view()
-        self.phase_canvas.draw()
+        end = self.current_step + 1
+        t, x, y = self.t_data[:end], self.x_data[:end], self.y_data[:end]
+        self.line_x.set_data(t, x)
+        self.line_y.set_data(t, y)
+        self.line_phase.set_data(x, y)
+        self.point_current.set_data([x[-1]], [y[-1]])
+        self.time_label.setText(f't = {t[-1]:.2f}')
+        self.time_canvas.draw_idle()
+        self.phase_canvas.draw_idle()
 
     def update_stats(self):
-        """Обновление статистики (считаем по всей траектории)"""
-        eqs = Analyzer.get_equilibria(self.model)
         stats = Analyzer.calculate_stats(self.t_data, self.x_data, self.y_data)
-        
-        text = "<h3>Стационарные точки:</h3>"
-        text += f"<b>E0 (0,0):</b> Седло.<br>"
-        
-        if eqs['E1']:
-            stab = Analyzer.analyze_stability(self.model, eqs['E1'][0], eqs['E1'][1])
-            text += f"<b>E1 ({eqs['E1'][0]:.2f}, {eqs['E1'][1]:.2f}):</b> {stab['type']}<br>"
-            text += f"<i>λ1={stab['eigenvalues'][0]:.3f}, λ2={stab['eigenvalues'][1]:.3f}</i><br>"
-        else:
-            text += "<b>E1:</b> Отсутствует<br>"
-            
-        text += "<h3>Статистика:</h3>"
-        text += f"Средние: x={stats['mean_x']:.2f}, y={stats['mean_y']:.2f}<br>"
-        text += f"Амплитуда: x={stats['amp_x']:.2f}, y={stats['amp_y']:.2f}<br>"
-        text += f"Период (жертвы): {stats['period_x']:.2f}<br>"
-        
+        lines = ["<b>Стационарные точки</b>"]
+        for name, coordinates in self.equilibria.items():
+            if coordinates is None:
+                lines.append(f'{name}: отсутствует')
+                continue
+            info = Analyzer.analyze_stability(self.model, *coordinates)
+            x, y = coordinates
+            lines.append(f'{name} ({x:.2f}; {y:.2f}) — {info["type"]}')
+            if name != 'E0':
+                values = ', '.join(f'{eigenvalue:.4g}'.replace('j', 'i') for eigenvalue in info['eigenvalues'])
+                lines.append(f'λ: {values}')
+        if isinstance(self.model, RosenzweigMacArthur):
+            critical = Analyzer.critical_capacity(self.model)
+            if critical is not None:
+                lines.append(f'Порог устойчивости Kкр = {critical:.2f}')
+        lines += [
+            '',
+            f'<b>Средние</b> x = {stats["mean_x"]:.2f}, y = {stats["mean_y"]:.2f}',
+            f'<b>Размах</b> x = {stats["amp_x"]:.2f}, y = {stats["amp_y"]:.2f}',
+        ]
+        period = stats['period_x']
+        lines.append(f'<b>Период жертв</b> {period:.2f}' if period else '<b>Период жертв</b> выраженных пиков нет')
         if stats['risk_extinction']:
-            text += "<br><b style='color:red;'>ВНИМАНИЕ: Риск вымирания!</b><br>"
-            
-        self.stats_text.setHtml(text)
+            lines.append('<b>Минимальная численность ниже 0,1</b>')
+        self.stats_text.setHtml('<br>'.join(lines))
 
-if __name__ == '__main__':    
+
+if __name__ == '__main__':
     app = QApplication(sys.argv)
-    app.setStyle("Fusion") 
+    app.setStyle('Fusion')
     window = MainWindow()
     window.show()
+    print("Лабораторная работа запущена. Выберите эксперимент в открытом окне.", flush=True)
     sys.exit(app.exec())
